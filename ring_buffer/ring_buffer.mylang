@@ -1,0 +1,178 @@
+std :: #import "std";
+libc :: #import "libc";
+
+__NR_memfd_create :: 319;
+memfd_create :: (name: *libc.c_char, flags: libc.c_unsigned_int) -> libc.syscall(__NR_memfd_create, name, flags);
+
+DEBUG :: true;
+
+RingBuffer :: struct {
+    buf: *mut u8;
+    capacity: usize;
+    push_idx: usize = 0;
+    pop_idx: usize = 0;
+    fd: libc.c_int;
+
+    destroy :: (rb: RingBuffer) -> {
+        std.mem.MMap.{ addr=rb.buf, len=rb.capacity * 2 }.unmap().unwrap("RingBuffer.destroy: unmap buffer");
+        libc.close(rb.fd) |> libc.result().unwrap("RingBuffer.destroy: close anonymous file");
+    }
+
+    new :: (capacity: usize) -> ?RingBuffer {
+        capacity := std.num.align_up(capacity, std.mem.pagesize());
+
+        fd := memfd_create("RingBuffer".ptr, 0) |> libc.result().unwrap("RingBuffer.new: create anonymous file").as(libc.c_int);
+        libc.ftruncate(fd, capacity.as(i64)) |> libc.result().unwrap("RingBuffer.new: set anonymous file capacity");
+
+        buf := std.mem.MMap.map_mem(null, 2 * capacity, .NONE, 0).unwrap().ptr().as(*mut u8);
+
+        std.mem.MMap.map(buf,                                capacity, .READ_WRITE, .SHARED, libc.MAP_FIXED, fd, 0).unwrap();
+        std.mem.MMap.map(buf |> std.ptr.add_bytes(capacity), capacity, .READ_WRITE, .SHARED, libc.MAP_FIXED, fd, 0).unwrap();
+
+        RingBuffer.{ buf, capacity, fd }
+    }
+
+    size :: (rb: *RingBuffer) -> {
+        if DEBUG  std.assert(rb.*.push_idx >= rb.*.pop_idx, "RingBuffer.size: rb.*.push_idx >= rb.*.pop_idx");
+        size := rb.*.push_idx - rb.*.pop_idx;
+        if DEBUG  std.assert(size <= rb.*.capacity, "RingBuffer.size: size <= rb.*.capacity");
+        size
+    }
+    available :: (rb: *RingBuffer) -> rb.*.capacity - rb.size();
+
+    /// writes `data` into the ring buffer if there is enough capacity left.
+    write :: (rb: *mut RingBuffer, data: []u8) -> bool {
+        if rb.available() < data.len return false;
+
+        libc.memcpy(rb.*.buf |> std.ptr.add_bytes(rb.*.push_idx), data.ptr, data.len);
+
+        rb.*.push_idx += data.len;
+        // `push_idx` may exceed `capacity`, which is fine because the `available` check above
+        // guarantees `capacity >= new_size`.
+        // `pop_idx` cannot exceed `capacity` (see wrapping logic in `try_read`), thus `push_idx`
+        // cannot exceed `2 * capacity` (the second copy of the virtual memory).
+
+        true
+    }
+
+    /// returns the number of bytes wrote.
+    /// `bytes_wrote < data.len` means that the RingBuffer is full after this operation.
+    write_as_much_as_possible :: (rb: *mut RingBuffer, data: []u8) -> usize {
+        write_len := std.num.min(data.len, rb.available());
+        ok := rb.write(data[..write_len]);
+        if DEBUG  std.assert(ok, "RingBuffer.write_as_much_as_possible must succeed!");
+        write_len
+    }
+
+    try_read :: (rb: *mut RingBuffer, out_buf: []mut u8) -> bool {
+        if rb.size() < out_buf.len return false;
+
+        libc.memcpy(out_buf.ptr, rb.*.buf |> std.ptr.add_bytes(rb.*.pop_idx), out_buf.len);
+
+        rb.*.pop_idx += out_buf.len;
+        if rb.*.pop_idx > rb.*.capacity {
+            if DEBUG  std.assert(rb.*.push_idx >= rb.*.pop_idx, "RingBuffer.try_read: rb.*.push_idx >= rb.*.pop_idx");
+            rb.*.push_idx -= rb.*.capacity;
+            rb.*.pop_idx -= rb.*.capacity;
+        }
+
+        true
+    }
+
+    read :: (rb: *mut RingBuffer, out_buf: []mut u8) -> []mut u8 {
+        read_len := std.num.min(out_buf.len, rb.size());
+        out_buf := out_buf[..read_len]mut;
+        ok := rb.try_read(out_buf);
+        if DEBUG  std.assert(ok, "RingBuffer.read must succeed!");
+        out_buf
+    }
+
+    debug :: (rb: *RingBuffer) -> {
+        BYTES_PER_LINE :: 32;
+        lines := rb.*.capacity / BYTES_PER_LINE;
+        remaining := rb.*.capacity % BYTES_PER_LINE;
+
+        buf := []u8.{ ptr=rb.*.buf, len=rb.*.capacity };
+
+        for line_idx in 0..lines {
+            for byte in buf[line_idx * BYTES_PER_LINE ..][..BYTES_PER_LINE] {
+                libc.printf("%02x ".ptr, byte);
+            }
+            libc.printf("\n".ptr);
+        }
+    }
+}
+
+main :: -> {
+    pagesize := std.mem.pagesize();
+
+    {
+        mut rb := RingBuffer.new(1000) orelse std.panic("oom");
+        defer rb.destroy();
+
+        // libc.printf("rb.ptr = %p\n".ptr, rb.buf);
+        // libc.printf("rb.capacity = %d\n".ptr, rb.capacity);
+        // libc.printf("rb.push_idx = %d\n".ptr, rb.push_idx);
+        // libc.printf("rb.pop_idx = %d\n".ptr, rb.pop_idx);
+        // libc.printf("rb.fd = %d\n".ptr, rb.fd);
+
+        for i in 0..1000 {
+            // libc.printf("\nWRITE %d:\n".ptr, i);
+            rb.&mut.write("Hello World!");
+
+            // libc.printf("rb.push_idx = %d\n".ptr, rb.push_idx);
+            // libc.printf("rb.pop_idx = %d\n".ptr, rb.pop_idx);
+
+            // libc.printf("\nREAD %d:\n".ptr, i);
+            mut buf: [100]u8;
+            read_buf := rb.&mut.read(buf[..]mut);
+
+            // libc.printf("read: \"%.*s\" (len = %d)\n".ptr, read_buf.len, read_buf.ptr, read_buf.len);
+            std.assert(read_buf.len == 12, "read_buf.len == 12");
+
+            // libc.printf("rb.ptr = %p\n".ptr, rb.buf);
+            // libc.printf("rb.capacity = %d\n".ptr, rb.capacity);
+            // libc.printf("rb.push_idx = %d\n".ptr, rb.push_idx);
+            // libc.printf("rb.pop_idx = %d\n".ptr, rb.pop_idx);
+            // libc.printf("rb.fd = %d\n".ptr, rb.fd);
+        }
+    }
+
+    {
+        mut rb := RingBuffer.new(1000) orelse std.panic("oom");
+        defer rb.destroy();
+
+        for i in 0..1000 {
+            //libc.printf("\nWRITE %d:\n".ptr, i);
+            ok := rb.&mut.write("Hello World!   #");
+            if !ok break;
+
+            //libc.printf("rb.push_idx = %d\n".ptr, rb.push_idx);
+            //libc.printf("rb.pop_idx = %d\n".ptr, rb.pop_idx);
+        }
+        //rb.&.debug();
+        std.assert(rb.push_idx == rb.capacity);
+        std.assert(rb.pop_idx == 0);
+        std.assert(rb.&mut.write_as_much_as_possible("Hello") == 0, "RingBuffer must be full already");
+
+        mut buf: [10000]u8;
+        rb.&mut.read(buf[..]mut);
+        std.assert(rb.push_idx == rb.capacity);
+        std.assert(rb.pop_idx == rb.capacity);
+
+        for i in 0..1000 {
+            //libc.printf("\nWRITE %d:\n".ptr, i);
+            ok := rb.&mut.write("Hello World!   #");
+            if !ok break;
+
+            //libc.printf("rb.push_idx = %d\n".ptr, rb.push_idx);
+            //libc.printf("rb.pop_idx = %d\n".ptr, rb.pop_idx);
+        }
+        std.assert(rb.push_idx == 2 * rb.capacity);
+        std.assert(rb.pop_idx == rb.capacity);
+        std.assert(rb.&mut.write_as_much_as_possible("Hello") == 0, "RingBuffer must be full already");
+    }
+
+    std.println("TEST OK");
+}
+

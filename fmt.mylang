@@ -1,0 +1,897 @@
+std :: #import "std";
+libc :: #import "libc";
+
+PANIC_INSTEAD_OF_REMAP :: false;
+
+// ----- fixed buffer -----
+
+BufWriter :: struct {
+    buf: []mut u8,
+    pos: uint = 0,
+
+    finish :: (w: BufWriter) -> w.buf[..w.pos]mut;
+
+    write :: (w: *mut BufWriter, data: []u8) -> ?void {
+        if data.len > w.*.buf.len - w.*.pos return null;
+        std.slice.copy(w.*.buf[w.*.pos..]mut[..data.len]mut, data);
+        w.*.pos += data.len;
+        Some({})
+    }
+
+    write_byte :: (w: *mut BufWriter, byte: u8) -> w.write(.[byte][..]);
+
+    write_uint :: (w: *mut BufWriter, mut num: uint) -> ?void {
+        BUF_CAPACITY :: 20; // log10(uint.MAX) ~ 19.27
+        mut digit_buf: [BUF_CAPACITY]u8;
+        mut digit_idx: uint = digit_buf.len;
+
+        loop {
+            least_sig_digit := (num % 10).as(u8);
+            num /= 10;
+
+            std.assert(digit_idx > 0);
+            digit_idx -= 1;
+            digit_buf[digit_idx] = '0' + least_sig_digit;
+
+            if num == 0 break;
+        }
+
+        w.write(digit_buf[digit_idx..])
+    }
+
+    write_int :: (w: *mut BufWriter, num: int) -> ?void {
+        if num >= 0 return w.write_uint(num.as(uint));
+
+        w.write_byte('-') orelse return null;
+        w.write_uint((-num).as(uint))
+    }
+}
+
+// ----- operations on alloc -----
+
+/// Calls `Allocator.remap` on every write
+AllocWriter :: struct {
+    alloc: std.mem.Allocator,
+    buf: []mut u8,
+
+    new :: (alloc: std.mem.Allocator) -> AllocWriter.{
+        alloc,
+        buf = alloc.alloc(u8, 0) orelse std.panic("oom"),
+    };
+
+    finish :: (w: AllocWriter) -> w.buf;
+
+    write :: (w: *mut AllocWriter, data: []u8) -> ?void {
+        new_buf := w.*.alloc.remap(w.*.buf, w.*.buf.len + data.len) orelse return null;
+        std.slice.copy(new_buf[w.*.buf.len..]mut, data);
+        w.*.buf = new_buf;
+        Some({})
+    }
+
+    write_byte :: (w: *mut AllocWriter, byte: u8) -> w.write(.[byte][..]);
+
+    write_uint :: (w: *mut AllocWriter, mut num: uint) -> ?void {
+        BUF_CAPACITY :: 20; // log10(uint.MAX) ~ 19.27
+        mut digit_buf: [BUF_CAPACITY]u8;
+        mut digit_idx: uint = digit_buf.len;
+
+        loop {
+            least_sig_digit := (num % 10).as(u8);
+            num /= 10;
+
+            std.assert(digit_idx > 0);
+            digit_idx -= 1;
+            digit_buf[digit_idx] = '0' + least_sig_digit;
+
+            if num == 0 break;
+        }
+
+        w.write(digit_buf[digit_idx..])
+    }
+
+    write_int :: (w: *mut AllocWriter, num: int) -> ?void {
+        if num >= 0 return w.write_uint(num.as(uint));
+
+        w.write_byte('-') orelse return null;
+        w.write_uint((-num).as(uint))
+    }
+}
+
+/// Buffered version of `AllocWriter`. Calls `Allocator.remap` only when the internal buffer is too
+/// small.
+AllocWriter2 :: struct {
+    alloc: std.mem.Allocator,
+    buf: []mut u8,
+    pos: uint = 0,
+
+    new :: (alloc: std.mem.Allocator, capacity: uint = 0) -> AllocWriter2.{
+        alloc,
+        buf = alloc.alloc(u8, capacity) orelse std.panic("oom"),
+    };
+
+    finish :: (w: AllocWriter2) -> {
+        w.alloc.resize(w.buf, w.pos) orelse std.panic("shrinking buffer cannot fail") // hopefully
+    }
+
+    write :: (w: *mut AllocWriter2, data: []u8) -> ?void {
+        if data.len > w.*.buf.len - w.*.pos {
+            #cold_path;
+            if PANIC_INSTEAD_OF_REMAP std.panic("");
+            w.*.buf = w.*.alloc.remap(w.*.buf, (w.*.buf.len + data.len) * 2) orelse return null;
+        }
+        std.slice.copy(w.*.buf[w.*.pos..]mut[..data.len]mut, data);
+        w.*.pos += data.len;
+        Some({})
+    }
+
+    write_byte :: (w: *mut AllocWriter2, byte: u8) -> w.write(.[byte][..]);
+
+    write_uint :: (w: *mut AllocWriter2, mut num: uint) -> ?void {
+        BUF_CAPACITY :: 20; // log10(uint.MAX) ~ 19.27
+        mut digit_buf: [BUF_CAPACITY]u8;
+        mut digit_idx: uint = digit_buf.len;
+
+        loop {
+            least_sig_digit := (num % 10).as(u8);
+            num /= 10;
+
+            std.assert(digit_idx > 0);
+            digit_idx -= 1;
+            digit_buf[digit_idx] = '0' + least_sig_digit;
+
+            if num == 0 break;
+        }
+
+        w.write(digit_buf[digit_idx..])
+    }
+
+    write_int :: (w: *mut AllocWriter2, mut num: int) -> ?void {
+        if num < 0 {
+            w.write_byte('-') orelse return null;
+            num = -num;
+        }
+        w.write_uint(num.as(uint))
+    }
+}
+
+// ----- Writer1 interface -----
+
+Writer1 :: struct {
+    buf: []mut u8;
+    pos: uint = 0;
+    resize: *(*mut Writer1, next_data: []u8) -> ?void;
+
+    write :: (w: *mut Writer1, data: []u8) -> ?void {
+        if data.len > w.*.buf.len - w.*.pos {
+            #cold_path;
+            if PANIC_INSTEAD_OF_REMAP std.panic("");
+            w.*.resize.*(w, data) orelse return null;
+        }
+        std.slice.copy(w.*.buf[w.*.pos..]mut[..data.len]mut, data);
+        w.*.pos += data.len;
+        Some({})
+    }
+
+    write_byte :: (w: *mut Writer1, byte: u8) -> w.write(.[byte][..]);
+
+    write_uint :: (w: *mut Writer1, mut num: uint) -> ?void {
+        BUF_CAPACITY :: 20; // log10(uint.MAX) ~ 19.27
+        mut digit_buf: [BUF_CAPACITY]u8;
+        mut digit_idx: uint = digit_buf.len;
+
+        loop {
+            least_sig_digit := (num % 10).as(u8);
+            num /= 10;
+
+            std.assert(digit_idx > 0);
+            digit_idx -= 1;
+            digit_buf[digit_idx] = '0' + least_sig_digit;
+
+            if num == 0 break;
+        }
+
+        w.write(digit_buf[digit_idx..])
+    }
+
+    write_int :: (w: *mut Writer1, mut num: int) -> ?void {
+        if num < 0 {
+            w.write_byte('-') orelse return null;
+            num = -num;
+        }
+        w.write_uint(num.as(uint))
+    }
+}
+
+AllocWriter3 :: struct {
+    writer: Writer1,
+    alloc: std.mem.Allocator,
+
+    new :: (alloc: std.mem.Allocator, capacity: uint = 0) -> AllocWriter3.{
+        alloc,
+        writer = .{
+            buf = alloc.alloc(u8, capacity) orelse std.panic("oom"),
+            resize = &_resize,
+        },
+    };
+
+    finish :: (w: AllocWriter3) -> {
+        w.alloc.resize(w.writer.buf, w.writer.pos) orelse std.panic("shrinking buffer cannot fail") // hopefully
+    }
+
+    /// the weird/unintuitive part is that `*mut Writer1` is used to mutate state outside the `Writer1`
+    _resize :: (w: *mut Writer1, next_data: []u8) -> {
+        //alloc := std.ptr.sub_bytes(w, #offsetof(AllocWriter3, writer)).as(*mut AllocWriter3).*.alloc;
+        alloc := w.as(*mut AllocWriter3).*.alloc;
+        // TODO: different/configurable growth factor/use same as std.Array
+        w.*.buf = alloc.remap(w.*.buf, (w.*.buf.len + next_data.len) * 2) orelse return null;
+        Some({})
+    }
+}
+
+BufWriter1 :: struct {
+    writer: Writer1,
+
+    new :: (buf: []mut u8) -> BufWriter1.(.{ buf, resize = &(_w, _d) -> null });
+    finish :: (w: BufWriter1) -> w.writer.buf[..w.writer.pos]mut;
+}
+
+// ----- Writer1 interface using Generics -----
+
+/// Impl must have a resize method.
+/// resize: *(self: *mut Impl, w: *mut Writer1, next_data: []u8) -> ?void;
+Writer2 :: struct($Impl) {
+    buf: []mut u8;
+    pos: uint = 0;
+    impl: Impl,
+
+    Self :: Writer2(Impl);
+
+    write :: (w: *mut Self, data: []u8) -> ?void {
+        if data.len > w.*.buf.len - w.*.pos {
+            #cold_path;
+            if PANIC_INSTEAD_OF_REMAP std.panic("");
+            w.*.impl.&mut.resize(w, data) orelse return null;
+        }
+        std.slice.copy(w.*.buf[w.*.pos..]mut[..data.len]mut, data);
+        w.*.pos += data.len;
+        Some({})
+    }
+
+    write_byte :: (w: *mut Self, byte: u8) -> w.write(.[byte][..]);
+
+    write_uint :: (w: *mut Self, mut num: uint) -> ?void {
+        BUF_CAPACITY :: 20; // log10(uint.MAX) ~ 19.27
+        mut digit_buf: [BUF_CAPACITY]u8;
+        mut digit_idx: uint = digit_buf.len;
+
+        loop {
+            least_sig_digit := (num % 10).as(u8);
+            num /= 10;
+
+            std.assert(digit_idx > 0);
+            digit_idx -= 1;
+            digit_buf[digit_idx] = '0' + least_sig_digit;
+
+            if num == 0 break;
+        }
+
+        w.write(digit_buf[digit_idx..])
+    }
+
+    write_int :: (w: *mut Self, mut num: int) -> ?void {
+        if num < 0 {
+            w.write_byte('-') orelse return null;
+            num = -num;
+        }
+        w.write_uint(num.as(uint))
+    }
+}
+
+AllocWriter4 :: struct {
+    writer: Writer2(Impl),
+
+    Impl :: struct {
+        alloc: std.mem.Allocator,
+
+        resize :: (self: *mut Impl, w: *mut Writer2(Impl), next_data: []u8) -> {
+            // TODO: different/configurable growth factor/use same as std.Array
+            w.*.buf = self.*.alloc.remap(w.*.buf, (w.*.buf.len + next_data.len) * 2) orelse return null;
+            Some({})
+        }
+    }
+
+    new :: (alloc: std.mem.Allocator, capacity: uint = 0) -> AllocWriter4.{
+        writer = .{
+            buf = alloc.alloc(u8, capacity) orelse std.panic("oom"),
+            impl = .{ alloc },
+        },
+    };
+
+    finish :: (w: AllocWriter4) -> {
+        w.writer.impl.alloc.resize(w.writer.buf, w.writer.pos) orelse std.panic("shrinking buffer cannot fail") // hopefully
+    }
+}
+
+BufWriter2 :: struct {
+    writer: Writer2(Impl2),
+    Impl2 :: struct { resize :: (_s: *mut any, _w: *mut any, next_data: []u8) -> null; }
+
+    new :: (buf: []mut u8) -> BufWriter2.(.{ buf, impl=.{} });
+    finish :: (w: BufWriter2) -> w.writer.buf[..w.writer.pos]mut;
+}
+
+// ----- Writer1 with Buffer behind pointer -----
+
+Writer3 :: struct {
+
+    Base :: struct {
+        buf: []mut u8;
+        pos: uint = 0;
+    }
+
+    data: *mut Base,
+    resize: *(data: *mut Base, next_data: []u8) -> ?void;
+
+    write :: (w: Writer3, data: []u8) -> ?void {
+        if data.len > w.data.*.buf.len - w.data.*.pos {
+            #cold_path;
+            if PANIC_INSTEAD_OF_REMAP std.panic("");
+            w.resize.*(w.data, data) orelse return null;
+        }
+        std.slice.copy(w.data.*.buf[w.data.*.pos..]mut[..data.len]mut, data);
+        w.data.*.pos += data.len;
+        Some({})
+    }
+
+    write_byte :: (w: Writer3, byte: u8) -> w.write(.[byte][..]);
+
+    write_uint :: (w: Writer3, mut num: uint) -> ?void {
+        BUF_CAPACITY :: 20; // log10(uint.MAX) ~ 19.27
+        mut digit_buf: [BUF_CAPACITY]u8;
+        mut digit_idx: uint = digit_buf.len;
+
+        loop {
+            least_sig_digit := (num % 10).as(u8);
+            num /= 10;
+
+            std.assert(digit_idx > 0);
+            digit_idx -= 1;
+            digit_buf[digit_idx] = '0' + least_sig_digit;
+
+            if num == 0 break;
+        }
+
+        w.write(digit_buf[digit_idx..])
+    }
+
+    write_int :: (w: Writer3, mut num: int) -> ?void {
+        if num < 0 {
+            w.write_byte('-') orelse return null;
+            num = -num;
+        }
+        w.write_uint(num.as(uint))
+    }
+}
+
+AllocWriter5 :: struct {
+    base: Writer3.Base,
+    alloc: std.mem.Allocator,
+
+    new :: (alloc: std.mem.Allocator, capacity: uint = 0) -> AllocWriter5.{
+        base = .{ buf = alloc.alloc(u8, capacity) orelse std.panic("oom") },
+        alloc,
+    };
+
+    writer :: (self: *mut AllocWriter5) -> Writer3.{
+        data=self.as(*mut Writer3.Base),
+        resize=&_resize
+    };
+
+    finish :: (w: AllocWriter5) -> {
+        w.alloc.resize(w.base.buf, w.base.pos) orelse std.panic("shrinking buffer cannot fail") // hopefully
+    }
+
+    /// the weird/unintuitive part is that `*mut Writer1` is used to mutate state outside the `Writer1`
+    _resize :: (w: *mut Writer3.Base, next_data: []u8) -> {
+        w := w.as(*mut AllocWriter5);
+        // TODO: different/configurable growth factor/use same as std.Array
+        w.*.base.buf = w.*.alloc.remap(w.*.base.buf, (w.*.base.buf.len + next_data.len) * 2) orelse return null;
+        Some({})
+    }
+}
+
+/// operations directly on buffer.
+create_text_buf_writer :: (buf: []mut u8) -> ?[]u8 {
+    mut w := BufWriter.{ buf };
+
+    w.&mut.write("Hello World ") orelse return null;
+    w.&mut.write_int(12345) orelse return null;
+    w.&mut.write(", ") orelse return null;
+    w.&mut.write_int(-321) orelse return null;
+    w.&mut.write_byte('!') orelse return null;
+
+    w.finish()
+}
+
+create_text_simple_alloc_writer :: (alloc: std.mem.Allocator) -> ?[]u8 {
+    mut w := AllocWriter.new(alloc);
+
+    w.&mut.write("Hello World ") orelse return null;
+    w.&mut.write_int(12345) orelse return null;
+    w.&mut.write(", ") orelse return null;
+    w.&mut.write_int(-321) orelse return null;
+    w.&mut.write_byte('!') orelse return null;
+
+    w.finish()
+}
+
+create_text_alloc_writer :: (alloc: std.mem.Allocator, cap: uint) -> ?[]u8 {
+    mut w := AllocWriter2.new(alloc, cap);
+
+    w.&mut.write("Hello World ") orelse return null;
+    w.&mut.write_int(12345) orelse return null;
+    w.&mut.write(", ") orelse return null;
+    w.&mut.write_int(-321) orelse return null;
+    w.&mut.write_byte('!') orelse return null;
+
+    w.finish()
+}
+
+/// directly initialize `buf` field. This bypasses the one alloc call in `AllocWriter2.new`
+/// with the call to `panic` (instead of `remap`) in `AllocWriter2.write` this is a fast as
+/// `create_text_buf_writer`. The `#cold_path` hint is sadly not enough.
+create_text_alloc_writer_bypass_alloc :: (alloc: std.mem.Allocator, buf: []mut u8) -> ?[]u8 {
+    mut w := AllocWriter2.{ alloc, buf };
+
+    w.&mut.write("Hello World ") orelse return null;
+    w.&mut.write_int(12345) orelse return null;
+    w.&mut.write(", ") orelse return null;
+    w.&mut.write_int(-321) orelse return null;
+    w.&mut.write_byte('!') orelse return null;
+
+    w.buf[..w.pos]mut
+}
+
+create_text_writer_interface :: (alloc: std.mem.Allocator, cap: uint) -> ?[]u8 {
+    mut w := AllocWriter3.new(alloc, cap);
+
+    w.writer.&mut.write("Hello World ") orelse return null;
+    w.writer.&mut.write_int(12345) orelse return null;
+    w.writer.&mut.write(", ") orelse return null;
+    w.writer.&mut.write_int(-321) orelse return null;
+    w.writer.&mut.write_byte('!') orelse return null;
+
+    w.finish()
+}
+
+create_text_buf_writer1 :: (buf: []mut u8) -> ?[]u8 {
+    mut w := BufWriter1.new(buf);
+
+    w.writer.&mut.write("Hello World ") orelse return null;
+    w.writer.&mut.write_int(12345) orelse return null;
+    w.writer.&mut.write(", ") orelse return null;
+    w.writer.&mut.write_int(-321) orelse return null;
+    w.writer.&mut.write_byte('!') orelse return null;
+
+    w.finish()
+}
+
+create_text_writer_interface2 :: (alloc: std.mem.Allocator, cap: uint) -> ?[]u8 {
+    mut w := AllocWriter4.new(alloc, cap);
+
+    w.writer.&mut.write("Hello World ") orelse return null;
+    w.writer.&mut.write_int(12345) orelse return null;
+    w.writer.&mut.write(", ") orelse return null;
+    w.writer.&mut.write_int(-321) orelse return null;
+    w.writer.&mut.write_byte('!') orelse return null;
+
+    w.finish()
+}
+
+create_text_buf_writer2 :: (buf: []mut u8) -> ?[]u8 {
+    mut w := BufWriter2.new(buf);
+
+    w.writer.&mut.write("Hello World ") orelse return null;
+    w.writer.&mut.write_int(12345) orelse return null;
+    w.writer.&mut.write(", ") orelse return null;
+    w.writer.&mut.write_int(-321) orelse return null;
+    w.writer.&mut.write_byte('!') orelse return null;
+
+    w.finish()
+}
+
+create_text_writer_interface3 :: (alloc: std.mem.Allocator, cap: uint) -> ?[]u8 {
+    mut w := AllocWriter5.new(alloc, cap);
+    w_i := w.&mut.writer();
+
+    w_i.write("Hello World ") orelse return null;
+    w_i.write_int(12345) orelse return null;
+    w_i.write(", ") orelse return null;
+    w_i.write_int(-321) orelse return null;
+    w_i.write_byte('!') orelse return null;
+
+    //w.&mut.writer().write("Hello World ") orelse return null;
+    //w.&mut.writer().write_int(12345) orelse return null;
+    //w.&mut.writer().write(", ") orelse return null;
+    //w.&mut.writer().write_int(-321) orelse return null;
+    //w.&mut.writer().write_byte('!') orelse return null;
+
+    w.finish()
+}
+
+main :: -> {
+    mut avg := .[0; 100];
+
+    BAD_CAP  :: 5;
+    GOOD_CAP :: 100;
+
+    N :: 1_000_000;
+    for _ in 0..N {
+        {
+            mut buf: [1024]u8;
+            mut buf := buf[..]mut;
+
+            start := std.time.now();
+            std.bench.black_box(&buf);
+            text := create_text_buf_writer(buf) orelse std.panic("oom");
+            buf = buf[text.len..]mut;
+            std.bench.black_box(&buf);
+            std.bench.black_box(&text);
+            avg[0] += xx start.elapsed().nanos;
+        }
+
+        {
+            mut buf: [1024]u8;
+            mut alloc := std.mem.FixedArenaAllocator.new(buf[..]mut);
+            alloc := alloc.&mut.allocator();
+
+            start := std.time.now();
+            std.bench.black_box(&buf);
+            std.bench.black_box(&alloc);
+            text := create_text_simple_alloc_writer(alloc) orelse std.panic("oom");
+            std.bench.black_box(&buf);
+            std.bench.black_box(&text);
+            avg[1] += xx start.elapsed().nanos;
+        }
+
+        if not PANIC_INSTEAD_OF_REMAP {
+            mut buf: [1024]u8;
+            mut alloc := std.mem.FixedArenaAllocator.new(buf[..]mut);
+            alloc := alloc.&mut.allocator();
+
+            start := std.time.now();
+            std.bench.black_box(&buf);
+            std.bench.black_box(&alloc);
+            text := create_text_alloc_writer(alloc, BAD_CAP) orelse std.panic("oom");
+            std.bench.black_box(&buf);
+            std.bench.black_box(&text);
+            avg[2] += xx start.elapsed().nanos;
+        }
+
+        {
+            mut buf: [1024]u8;
+            mut alloc := std.mem.FixedArenaAllocator.new(buf[..]mut);
+            alloc := alloc.&mut.allocator();
+
+            start := std.time.now();
+            std.bench.black_box(&buf);
+            std.bench.black_box(&alloc);
+            text := create_text_alloc_writer(alloc, GOOD_CAP) orelse std.panic("oom");
+            std.bench.black_box(&buf);
+            std.bench.black_box(&text);
+            avg[3] += xx start.elapsed().nanos;
+        }
+
+        {
+            mut buf: [1024]u8;
+            mut buf := buf[..]mut;
+            mut alloc := std.mem.FixedArenaAllocator.new(buf);
+            alloc := alloc.&mut.allocator();
+
+            start := std.time.now();
+            std.bench.black_box(&buf);
+            std.bench.black_box(&alloc);
+            text := create_text_alloc_writer_bypass_alloc(alloc, buf) orelse std.panic("oom");
+            buf = buf[text.len..]mut;
+            std.bench.black_box(&buf);
+            std.bench.black_box(&text);
+            avg[4] += xx start.elapsed().nanos;
+        }
+
+        if not PANIC_INSTEAD_OF_REMAP {
+            mut buf: [1024]u8;
+            mut alloc := std.mem.FixedArenaAllocator.new(buf[..]mut);
+            alloc := alloc.&mut.allocator();
+
+            start := std.time.now();
+            std.bench.black_box(&buf);
+            std.bench.black_box(&alloc);
+            text := create_text_writer_interface(alloc, BAD_CAP) orelse std.panic("oom");
+            std.bench.black_box(&buf);
+            std.bench.black_box(&text);
+            avg[5] += xx start.elapsed().nanos;
+        }
+
+        {
+            mut buf: [1024]u8;
+            mut alloc := std.mem.FixedArenaAllocator.new(buf[..]mut);
+            alloc := alloc.&mut.allocator();
+
+            start := std.time.now();
+            std.bench.black_box(&buf);
+            std.bench.black_box(&alloc);
+            text := create_text_writer_interface(alloc, GOOD_CAP) orelse std.panic("oom");
+            std.bench.black_box(&buf);
+            std.bench.black_box(&text);
+            avg[6] += xx start.elapsed().nanos;
+        }
+
+        {
+            mut buf: [1024]u8;
+            mut buf := buf[..]mut;
+
+            start := std.time.now();
+            std.bench.black_box(&buf);
+            text := create_text_buf_writer1(buf) orelse std.panic("oom");
+            buf = buf[text.len..]mut;
+            std.bench.black_box(&buf);
+            std.bench.black_box(&text);
+            avg[7] += xx start.elapsed().nanos;
+        }
+
+        if not PANIC_INSTEAD_OF_REMAP {
+            mut buf: [1024]u8;
+            mut alloc := std.mem.FixedArenaAllocator.new(buf[..]mut);
+            alloc := alloc.&mut.allocator();
+
+            start := std.time.now();
+            std.bench.black_box(&buf);
+            std.bench.black_box(&alloc);
+            text := create_text_writer_interface2(alloc, BAD_CAP) orelse std.panic("oom");
+            std.bench.black_box(&buf);
+            std.bench.black_box(&text);
+            avg[8] += xx start.elapsed().nanos;
+        }
+
+        {
+            mut buf: [1024]u8;
+            mut alloc := std.mem.FixedArenaAllocator.new(buf[..]mut);
+            alloc := alloc.&mut.allocator();
+
+            start := std.time.now();
+            std.bench.black_box(&buf);
+            std.bench.black_box(&alloc);
+            text := create_text_writer_interface2(alloc, GOOD_CAP) orelse std.panic("oom");
+            std.bench.black_box(&buf);
+            std.bench.black_box(&text);
+            avg[9] += xx start.elapsed().nanos;
+        }
+
+        {
+            mut buf: [1024]u8;
+            mut buf := buf[..]mut;
+
+            start := std.time.now();
+            std.bench.black_box(&buf);
+            text := create_text_buf_writer2(buf) orelse std.panic("oom");
+            buf = buf[text.len..]mut;
+            std.bench.black_box(&buf);
+            std.bench.black_box(&text);
+            avg[10] += xx start.elapsed().nanos;
+        }
+
+        if not PANIC_INSTEAD_OF_REMAP {
+            mut buf: [1024]u8;
+            mut alloc := std.mem.FixedArenaAllocator.new(buf[..]mut);
+            alloc := alloc.&mut.allocator();
+
+            start := std.time.now();
+            std.bench.black_box(&buf);
+            std.bench.black_box(&alloc);
+            text := create_text_writer_interface3(alloc, BAD_CAP) orelse std.panic("oom");
+            std.bench.black_box(&buf);
+            std.bench.black_box(&text);
+            avg[11] += xx start.elapsed().nanos;
+        }
+
+        {
+            mut buf: [1024]u8;
+            mut alloc := std.mem.FixedArenaAllocator.new(buf[..]mut);
+            alloc := alloc.&mut.allocator();
+
+            start := std.time.now();
+            std.bench.black_box(&buf);
+            std.bench.black_box(&alloc);
+            text := create_text_writer_interface3(alloc, GOOD_CAP) orelse std.panic("oom");
+            std.bench.black_box(&buf);
+            std.bench.black_box(&text);
+            avg[12] += xx start.elapsed().nanos;
+        }
+    }
+
+    libc.printf("min clock measurement:                    %d ns\n\n".ptr, std.time.now().elapsed().nanos);
+
+    {
+        mut buf: [1024]u8;
+        mut buf := buf[..]mut;
+
+        text := create_text_buf_writer(buf) orelse std.panic("oom");
+        buf = buf[text.len..]mut;
+
+        libc.printf(
+            "BufWriter:                               %10f ns | \"%.*s\" (len = %d)\n".ptr,
+            avg[0].as(f64) / N,
+            text.len, text.ptr, text.len,
+        );
+    }
+
+    {
+        mut buf: [1024]u8;
+        mut alloc := std.mem.FixedArenaAllocator.new(buf[..]mut);
+        alloc := alloc.&mut.allocator();
+
+        text := create_text_simple_alloc_writer(alloc) orelse std.panic("oom");
+
+        libc.printf(
+            "AllocWriter (always remap):              %10f ns | \"%.*s\" (len = %d)\n".ptr,
+            avg[1].as(f64) / N,
+            text.len, text.ptr, text.len,
+        );
+    }
+
+    if not PANIC_INSTEAD_OF_REMAP {
+        mut buf: [1024]u8;
+        mut alloc := std.mem.FixedArenaAllocator.new(buf[..]mut);
+        alloc := alloc.&mut.allocator();
+
+        text := create_text_alloc_writer(alloc, BAD_CAP) orelse std.panic("oom");
+
+        libc.printf(
+            "AllocWriter (buffered):                  %10f ns | \"%.*s\" (len = %d)\n".ptr,
+            avg[2].as(f64) / N,
+            text.len, text.ptr, text.len,
+        );
+    }
+
+    {
+        mut buf: [1024]u8;
+        mut alloc := std.mem.FixedArenaAllocator.new(buf[..]mut);
+        alloc := alloc.&mut.allocator();
+
+        text := create_text_alloc_writer(alloc, GOOD_CAP) orelse std.panic("oom");
+
+        libc.printf(
+            "AllocWriter (buffered; good capacity):   %10f ns | \"%.*s\" (len = %d)\n".ptr,
+            avg[3].as(f64) / N,
+            text.len, text.ptr, text.len,
+        );
+    }
+
+    {
+        mut buf: [1024]u8;
+        mut buf := buf[..]mut;
+        mut alloc := std.mem.FixedArenaAllocator.new(buf);
+        alloc := alloc.&mut.allocator();
+
+        text := create_text_alloc_writer_bypass_alloc(alloc, buf) orelse std.panic("oom");
+        buf = buf[text.len..]mut;
+
+        libc.printf(
+            "AllocWriter (bapass all alloc calls):    %10f ns | \"%.*s\" (len = %d)\n".ptr,
+            avg[4].as(f64) / N,
+            text.len, text.ptr, text.len,
+        );
+    }
+
+    if not PANIC_INSTEAD_OF_REMAP {
+        mut buf: [1024]u8;
+        mut alloc := std.mem.FixedArenaAllocator.new(buf[..]mut);
+        alloc := alloc.&mut.allocator();
+
+        text := create_text_writer_interface(alloc, BAD_CAP) orelse std.panic("oom");
+
+        libc.printf(
+            "Writer1 Interface:                       %10f ns | \"%.*s\" (len = %d)\n".ptr,
+            avg[5].as(f64) / N,
+            text.len, text.ptr, text.len,
+        );
+    }
+
+    {
+        mut buf: [1024]u8;
+        mut alloc := std.mem.FixedArenaAllocator.new(buf[..]mut);
+        alloc := alloc.&mut.allocator();
+
+        text := create_text_writer_interface(alloc, GOOD_CAP) orelse std.panic("oom");
+
+        libc.printf(
+            "Writer1 Interface (good capacity):       %10f ns | \"%.*s\" (len = %d)\n".ptr,
+            avg[6].as(f64) / N,
+            text.len, text.ptr, text.len,
+        );
+    }
+
+    {
+        mut buf: [1024]u8;
+        mut buf := buf[..]mut;
+
+        text := create_text_buf_writer1(buf) orelse std.panic("oom");
+        buf = buf[text.len..]mut;
+
+        libc.printf(
+            "BufWriter1:                              %10f ns | \"%.*s\" (len = %d)\n".ptr,
+            avg[7].as(f64) / N,
+            text.len, text.ptr, text.len,
+        );
+    }
+
+    if not PANIC_INSTEAD_OF_REMAP {
+        mut buf: [1024]u8;
+        mut alloc := std.mem.FixedArenaAllocator.new(buf[..]mut);
+        alloc := alloc.&mut.allocator();
+
+        text := create_text_writer_interface2(alloc, BAD_CAP) orelse std.panic("oom");
+
+        libc.printf(
+            "Writer2 Interface:                       %10f ns | \"%.*s\" (len = %d)\n".ptr,
+            avg[8].as(f64) / N,
+            text.len, text.ptr, text.len,
+        );
+    }
+
+    {
+        mut buf: [1024]u8;
+        mut alloc := std.mem.FixedArenaAllocator.new(buf[..]mut);
+        alloc := alloc.&mut.allocator();
+
+        text := create_text_writer_interface2(alloc, GOOD_CAP) orelse std.panic("oom");
+
+        libc.printf(
+            "Writer2 Interface (good capacity):       %10f ns | \"%.*s\" (len = %d)\n".ptr,
+            avg[9].as(f64) / N,
+            text.len, text.ptr, text.len,
+        );
+    }
+
+    {
+        mut buf: [1024]u8;
+        mut buf := buf[..]mut;
+
+        text := create_text_buf_writer2(buf) orelse std.panic("oom");
+        buf = buf[text.len..]mut;
+
+        libc.printf(
+            "BufWriter2:                              %10f ns | \"%.*s\" (len = %d)\n".ptr,
+            avg[10].as(f64) / N,
+            text.len, text.ptr, text.len,
+        );
+    }
+
+    if not PANIC_INSTEAD_OF_REMAP {
+        mut buf: [1024]u8;
+        mut alloc := std.mem.FixedArenaAllocator.new(buf[..]mut);
+        alloc := alloc.&mut.allocator();
+
+        text := create_text_writer_interface3(alloc, BAD_CAP) orelse std.panic("oom");
+
+        libc.printf(
+            "Writer3 Interface:                       %10f ns | \"%.*s\" (len = %d)\n".ptr,
+            avg[11].as(f64) / N,
+            text.len, text.ptr, text.len,
+        );
+    }
+
+    {
+        mut buf: [1024]u8;
+        mut alloc := std.mem.FixedArenaAllocator.new(buf[..]mut);
+        alloc := alloc.&mut.allocator();
+
+        text := create_text_writer_interface3(alloc, GOOD_CAP) orelse std.panic("oom");
+
+        libc.printf(
+            "Writer3 Interface (good capacity):       %10f ns | \"%.*s\" (len = %d)\n".ptr,
+            avg[12].as(f64) / N,
+            text.len, text.ptr, text.len,
+        );
+    }
+}

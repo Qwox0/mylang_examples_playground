@@ -1,0 +1,76 @@
+std :: #import "std";
+libc :: #import "libc";
+
+format_uint :: (mut num: uint, buf: []mut u8) -> []u8 {
+    BUF_CAPACITY :: 20; // log10(uint.MAX) ~ 19.27
+    mut digit_buf: [BUF_CAPACITY]u8;
+    mut digit_idx: uint = digit_buf.len;
+
+    loop {
+        least_sig_digit := (num % 10).as(u8);
+        num /= 10;
+
+        std.assert(digit_idx > 0);
+        digit_idx -= 1;
+        digit_buf[digit_idx] = '0' + least_sig_digit;
+
+        if num == 0 break;
+    }
+
+    num_len := digit_buf.len - digit_idx;
+    if buf.len < num_len return std.panic("buf too small");
+    std.slice.copy(buf[..num_len]mut, digit_buf[digit_idx..])
+}
+
+format_int :: (mut num: int, buf: []mut u8) -> []u8 {
+    if num >= 0 return format_uint(num.as(uint), buf);
+
+    if buf.len == 0 std.panic("buf too small");
+    buf[0] = '-';
+    uint_len := format_uint((-num).as(uint), buf[1..]mut).len;
+    buf[..1 + uint_len]
+}
+
+main :: -> {
+    for x in 0..20 {
+        libc.printf("x = %2d %5b\n".ptr, x, x);
+    }
+
+    mut buf_: [1000]u8;
+    mut buf := buf_[..]mut;
+
+    libc.printf("'0' = %d\n".ptr, '0');
+    libc.printf("'9' = %d\n".ptr, '9');
+
+    {
+        a := format_uint(12345, buf);
+        buf = buf[a.len..]mut;
+        libc.printf("a = \"%.*s\"\n".ptr, a.len, a.ptr);
+    }
+
+    {
+        a := format_uint(0, buf);
+        buf = buf[a.len..]mut;
+        libc.printf("a = \"%.*s\"\n".ptr, a.len, a.ptr);
+    }
+
+    {
+        a := format_uint(std.num.u64_MAX, buf);
+        buf = buf[a.len..]mut;
+        libc.printf("a = \"%.*s\"\n".ptr, a.len, a.ptr);
+    }
+
+    {
+        a := format_int(12345, buf);
+        buf = buf[a.len..]mut;
+        libc.printf("a = \"%.*s\"\n".ptr, a.len, a.ptr);
+    }
+
+    {
+        a := format_int(-54321, buf);
+        buf = buf[a.len..]mut;
+        libc.printf("a = \"%.*s\"\n".ptr, a.len, a.ptr);
+    }
+
+    libc.printf("buf_ = '%s'\n".ptr, buf_);
+}
