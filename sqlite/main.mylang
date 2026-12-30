@@ -1,0 +1,92 @@
+std :: #import "std";
+libc :: #import "libc";
+sqlite3 :: #import "./sqlite3.h.mylang";
+
+cstr :: *u8;
+
+Sqlite3 :: struct {
+    conn: ?*mut sqlite3.sqlite3;
+
+    Error :: struct {
+        code: libc.c_int;
+
+        msg_ptr :: (e: Error) -> sqlite3.errstr(e.code) orelse "error message not available".ptr;
+        msg :: (e: Error) -> switch sqlite3.errstr(e.code) {
+            Some msg :> std.str.from_cstr(msg),
+            null :> "error message not available",
+        };
+    }
+
+    // TODO: generic enum
+    VoidResult :: enum {
+        Ok,
+        Err(Error),
+        unwrap :: (r: VoidResult, loc := #caller_location) -> switch r { .Ok :> r, .Err e :> std.panic(e.msg(), loc) };
+    }
+    OpenResult :: enum {
+        Ok(Sqlite3),
+        Err(Error),
+        unwrap :: (r: OpenResult, loc := #caller_location) -> switch r { .Ok :> r, .Err e :> std.panic(e.msg(), loc) };
+    }
+
+    r :: (rc: libc.c_int) -> if rc == sqlite3.OK { null } else { Some(Error.(rc)) };
+
+    close :: (db: Sqlite3) -> VoidResult {
+        r(sqlite3.close(db.conn)) |> switch { Some err :> return .Err(err) } else {};
+        .Ok
+    }
+
+    open :: (filename: cstr) -> OpenResult {
+        mut conn: *mut sqlite3.sqlite3;
+        r(sqlite3.open(filename, &mut conn)) |> switch { Some err :> return .Err(err) } else {};
+        .Ok(.{ conn })
+    }
+
+    ExecError :: struct {
+        msg_ptr: *mut u8,
+        destroy :: (err: ExecError) -> void  sqlite3.free(err.msg_ptr);
+        msg :: (e: ExecError) -> std.str.from_cstr(e.msg_ptr),
+    }
+
+    ExecResult :: enum {
+        Ok,
+        Err(ExecError),
+        destroy :: (r: ExecResult) -> switch r { .Err e :> e.destroy() } else {};
+        unwrap :: (r: ExecResult, loc := #caller_location) -> switch r { .Ok :> r, .Err e :> std.panic(e.msg(), loc) };
+    }
+
+    exec :: (db: Sqlite3, sql: cstr) -> ExecResult {
+        mut errmsg: ?*mut u8 = null;
+
+        rc := r(sqlite3.exec(db.conn, sql, null, null, &mut errmsg)) |> switch { Some err :> {
+            errmsg := errmsg orelse std.panic("expected error message");
+            return .Err(.{ msg_ptr=errmsg });
+        }} else {};
+        .Ok
+    }
+
+}
+
+main :: -> {
+    libc.printf("sqlite version: %s\n".ptr, sqlite3.libversion());
+
+    TEST_DB_FILE :: "./test.db";
+
+    db := Sqlite3.open(TEST_DB_FILE.ptr).unwrap();
+    defer db.close().unwrap();
+
+    db.exec(
+        \\ DROP TABLE IF EXISTS user;
+        \\
+        \\ CREATE TABLE user (
+        \\     id INTEGER PRIMARY KEY,
+        \\     name TEXT NOT NULL
+        \\ );
+        \\
+        \\ INSERT INTO user (name) VALUES ('Person A');
+        \\ INSERT INTO user (name) VALUES ('Person B');
+        \\ INSERT INTO user (name) VALUES ('Person C');
+        \\ INSERT INTO user (name) VALUES ('Person D');
+    .ptr).unwrap();
+
+}

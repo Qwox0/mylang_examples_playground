@@ -1,0 +1,17 @@
+std :: #import "std";
+
+main :: -> {
+    std.bindgen.c.generate_c_bindings(
+        "sqlite3",
+        "./sqlite3.h",
+        .[
+            "-I".ptr, "/usr/local/lib/clang/18/include".ptr, // stdarg.h
+        ][..],
+        "./sqlite3.h.mylang",
+        .{
+            convert_macros=true,
+            trim_macro_prefix=true,
+            macro_prefix="sqlite",
+        }
+    );
+}
